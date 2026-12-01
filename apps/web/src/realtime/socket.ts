@@ -8,6 +8,7 @@ export type RoomSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 export function connectRoomSocket(token: string): RoomSocket {
   const options = {
     auth: { token },
+    transports: ["websocket", "polling"],
     reconnection: true,
     reconnectionDelay: 500,
     reconnectionDelayMax: 3_000,

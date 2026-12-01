@@ -4,8 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   MAX_CHAT_MESSAGE_LENGTH,
+  MAX_REPLY_PREVIEW_LENGTH,
+  chatReactionAckSchema,
   chatSendAckSchema,
   type ChatMessage,
+  type ChatReactionAck,
+  type ChatReactionUpdate,
   type ChatSendAck,
   type LeaveRoomAck,
 } from "@tempass/shared";
@@ -17,7 +21,9 @@ import {
   connectSocket,
   delay,
   sendChatMessage,
+  sendChatReaction,
   waitForChatMessage,
+  waitForChatReaction,
 } from "./helpers/socket";
 
 let currentRuntime: TestRuntime | undefined;
@@ -51,6 +57,12 @@ async function createRoomWithTwoParticipants(
 }
 
 function expectAccepted(ack: ChatSendAck): asserts ack is Extract<ChatSendAck, { ok: true }> {
+  expect(ack.ok).toBe(true);
+}
+
+function expectReactionAccepted(
+  ack: ChatReactionAck,
+): asserts ack is Extract<ChatReactionAck, { ok: true }> {
   expect(ack.ok).toBe(true);
 }
 
@@ -429,6 +441,199 @@ describe("room chat over Socket.IO", () => {
           (participant) => participant.id === first.snapshot.self.id,
         )?.connected,
       ).toBe(false);
+    });
+  });
+
+  it("attaches a canonical reply preview when replying to a room message and rejects invalid targets", async () => {
+    const test = await setup({ chatHistoryLimit: 3 });
+    const { creator, first, second } = await createRoomWithTwoParticipants(test);
+    const otherRoom = await createRoomViaHttp(test.runtime.app, { displayName: "Bea" });
+    const other = await connectSocket(test.url, otherRoom.sessionToken);
+
+    const longText = "a".repeat(MAX_REPLY_PREVIEW_LENGTH + 25);
+    const originalAck = await sendChatMessage(first.socket, { text: longText });
+    expectAccepted(originalAck);
+
+    const otherRoomMessageAck = await sendChatMessage(other.socket, { text: "Secret" });
+    expectAccepted(otherRoomMessageAck);
+
+    const missingReplyAck = await sendChatMessage(second.socket, {
+      text: "Replying to ghost",
+      replyToId: "nonexistent-id",
+    });
+    expect(missingReplyAck).toEqual({ ok: false, code: "INVALID_INPUT" });
+
+    const crossRoomReplyAck = await sendChatMessage(second.socket, {
+      text: "Replying across rooms",
+      replyToId: otherRoomMessageAck.message.id,
+    });
+    expect(crossRoomReplyAck).toEqual({ ok: false, code: "INVALID_INPUT" });
+
+    const firstDelivery = waitForChatMessage(first.socket);
+    const secondDelivery = waitForChatMessage(second.socket);
+    const replyAck = await sendChatMessage(second.socket, {
+      text: "That was long!",
+      replyToId: originalAck.message.id,
+    });
+    expectAccepted(replyAck);
+
+    const [firstReceived, secondReceived] = await Promise.all([
+      firstDelivery,
+      secondDelivery,
+    ]);
+
+    expect(firstReceived).toEqual(replyAck.message);
+    expect(secondReceived).toEqual(replyAck.message);
+    expect(replyAck.message.replyTo).toEqual({
+      id: originalAck.message.id,
+      senderId: creator.participant.id,
+      senderName: "Alex",
+      text: `${"a".repeat(MAX_REPLY_PREVIEW_LENGTH - 1)}…`,
+      hasMedia: false,
+    });
+
+    // Push the original message out of the 3-message history window and ensure the reply keeps its snapshot.
+    expectAccepted(await sendChatMessage(first.socket, { text: "filler 1" }));
+    expectAccepted(await sendChatMessage(first.socket, { text: "filler 2" }));
+
+    const history = test.runtime.roomService.getChatHistory(creator.room.id);
+    expect(history).toHaveLength(3);
+    expect(history?.[0]?.id).toBe(replyAck.message.id);
+    expect(history?.[0]?.replyTo?.id).toBe(originalAck.message.id);
+  });
+
+  it("supports single-reaction-per-participant toggling, replacement, room isolation, and snapshot persistence", async () => {
+    const test = await setup();
+    const { creator, guest, first, second } = await createRoomWithTwoParticipants(test);
+    const otherRoom = await createRoomViaHttp(test.runtime.app, { displayName: "Bea" });
+    const other = await connectSocket(test.url, otherRoom.sessionToken);
+
+    const otherUpdates: ChatReactionUpdate[] = [];
+    other.socket.on("chat:reaction", (update) => otherUpdates.push(update));
+
+    const messageAck = await sendChatMessage(first.socket, { text: "What a plot twist!" });
+    expectAccepted(messageAck);
+    const messageId = messageAck.message.id;
+
+    // 1. Alex adds ❤️
+    const firstAddDelivery = waitForChatReaction(first.socket);
+    const secondAddDelivery = waitForChatReaction(second.socket);
+    const addAck = await sendChatReaction(first.socket, { messageId, emoji: "❤️" });
+    expectReactionAccepted(addAck);
+    expect(chatReactionAckSchema.safeParse(addAck).success).toBe(true);
+
+    const [addedOnFirst, addedOnSecond] = await Promise.all([
+      firstAddDelivery,
+      secondAddDelivery,
+    ]);
+    expect(addedOnFirst).toEqual({
+      messageId,
+      reactions: [
+        { emoji: "❤️", participantId: creator.participant.id, participantName: "Alex" },
+      ],
+    });
+    expect(addedOnSecond).toEqual(addedOnFirst);
+
+    // 2. Alex switches from ❤️ to 😂 (replaces previous reaction)
+    const replaceDelivery = waitForChatReaction(second.socket);
+    const replaceAck = await sendChatReaction(first.socket, { messageId, emoji: "😂" });
+    expectReactionAccepted(replaceAck);
+    expect(await replaceDelivery).toEqual({
+      messageId,
+      reactions: [
+        { emoji: "😂", participantId: creator.participant.id, participantName: "Alex" },
+      ],
+    });
+
+    // 3. Sam also reacts with 😂
+    const samReactDelivery = waitForChatReaction(first.socket);
+    const samReactAck = await sendChatReaction(second.socket, { messageId, emoji: "😂" });
+    expectReactionAccepted(samReactAck);
+    expect(await samReactDelivery).toEqual({
+      messageId,
+      reactions: [
+        { emoji: "😂", participantId: creator.participant.id, participantName: "Alex" },
+        { emoji: "😂", participantId: guest.participant.id, participantName: "Sam" },
+      ],
+    });
+
+    // 4. Reconnecting client receives persisted reactions in room:snapshot
+    second.socket.disconnect();
+    const reconnected = await connectSocket(test.url, guest.sessionToken);
+    expect(reconnected.snapshot.messages[0]?.reactions).toEqual([
+      { emoji: "😂", participantId: creator.participant.id, participantName: "Alex" },
+      { emoji: "😂", participantId: guest.participant.id, participantName: "Sam" },
+    ]);
+
+    // 5. Alex clicks 😂 again -> toggles off, Sam's 😂 remains
+    const removeAlexDelivery = waitForChatReaction(reconnected.socket);
+    const removeAlexAck = await sendChatReaction(first.socket, { messageId, emoji: "😂" });
+    expectReactionAccepted(removeAlexAck);
+    expect(await removeAlexDelivery).toEqual({
+      messageId,
+      reactions: [
+        { emoji: "😂", participantId: guest.participant.id, participantName: "Sam" },
+      ],
+    });
+
+    // 6. Sam clicks 😂 again -> empty reactions
+    const removeSamDelivery = waitForChatReaction(first.socket);
+    const removeSamAck = await sendChatReaction(reconnected.socket, { messageId, emoji: "😂" });
+    expectReactionAccepted(removeSamAck);
+    expect(await removeSamDelivery).toEqual({ messageId, reactions: [] });
+
+    await delay(100);
+    expect(otherUpdates).toHaveLength(0);
+
+    // Other room cannot react to this room's message
+    const crossRoomAck = await sendChatReaction(other.socket, { messageId, emoji: "🔥" });
+    expect(crossRoomAck).toEqual({ ok: false, code: "INVALID_INPUT" });
+  });
+
+  it("rejects malformed, unauthorized, and rate-limited reactions", async () => {
+    const test = await setup({
+      chatReactionRateLimitMax: 2,
+      chatReactionRateLimitWindowMs: 10_000,
+    });
+    const { first, second } = await createRoomWithTwoParticipants(test);
+    const messageAck = await sendChatMessage(first.socket, { text: "React to me" });
+    expectAccepted(messageAck);
+    const messageId = messageAck.message.id;
+
+    for (const badPayload of [
+      { messageId, emoji: "not-emoji" },
+      { messageId, emoji: "😀😀" },
+      { messageId, emoji: "❤️", participantId: "forged" },
+      null,
+    ]) {
+      expect(await sendChatReaction(first.socket, badPayload)).toEqual({
+        ok: false,
+        code: "INVALID_INPUT",
+      });
+    }
+
+    // Valid reactions consume allowance; schema-malformed ones did not
+    expectReactionAccepted(await sendChatReaction(first.socket, { messageId, emoji: "❤️" }));
+    expectReactionAccepted(await sendChatReaction(first.socket, { messageId, emoji: "🔥" }));
+    expect(await sendChatReaction(first.socket, { messageId, emoji: "👍" })).toEqual({
+      ok: false,
+      code: "RATE_LIMITED",
+    });
+
+    // Nonexistent message ID in this room is rejected
+    expect(await sendChatReaction(second.socket, { messageId: "missing-id", emoji: "❤️" })).toEqual(
+      { ok: false, code: "INVALID_INPUT" },
+    );
+
+    // Participant who left cannot react
+    const leaveAck = await new Promise<LeaveRoomAck>((resolve) => {
+      second.socket.emit("room:leave", {}, resolve);
+    });
+    expect(leaveAck).toEqual({ ok: true });
+
+    expect(await sendChatReaction(second.socket, { messageId, emoji: "❤️" })).toEqual({
+      ok: false,
+      code: "UNAUTHORIZED",
     });
   });
 });

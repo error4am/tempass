@@ -19,6 +19,8 @@ export interface TempassRuntimeOptions {
   chatHistoryLimit?: number;
   chatRateLimitWindowMs?: number;
   chatRateLimitMaxMessages?: number;
+  chatReactionRateLimitWindowMs?: number;
+  chatReactionRateLimitMax?: number;
   playbackRateLimitWindowMs?: number;
   playbackRateLimitMaxCommands?: number;
   mediaMaxImageBytes?: number;
@@ -75,6 +77,8 @@ export function createRuntime(options: TempassRuntimeOptions = {}): TempassRunti
     corsOrigin,
     chatRateLimitWindowMs: options.chatRateLimitWindowMs,
     chatRateLimitMaxMessages: options.chatRateLimitMaxMessages,
+    chatReactionRateLimitWindowMs: options.chatReactionRateLimitWindowMs,
+    chatReactionRateLimitMax: options.chatReactionRateLimitMax,
     playbackRateLimitWindowMs: options.playbackRateLimitWindowMs,
     playbackRateLimitMaxCommands: options.playbackRateLimitMaxCommands,
   });

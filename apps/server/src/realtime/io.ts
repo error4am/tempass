@@ -4,6 +4,7 @@ import {
   SOCKET_EVENTS,
   bridgeCommandSchema,
   bridgeStateReportSchema,
+  chatReactionPayloadSchema,
   clockSyncRequestSchema,
   leaveRoomPayloadSchema,
   playbackCommandSchema,
@@ -13,6 +14,8 @@ import {
   webrtcSignalSchema,
   type BridgeState,
   type ChatMessage,
+  type ChatReactionAck,
+  type ChatReactionUpdate,
   type ChatSendAck,
   type ClientToServerEvents,
   type ClockSyncAck,
@@ -51,6 +54,9 @@ export type TempassSocketServer = Server<
 const DEFAULT_CHAT_RATE_LIMIT_WINDOW_MS = 10_000;
 const DEFAULT_CHAT_RATE_LIMIT_MAX_MESSAGES = 10;
 
+const DEFAULT_REACTION_RATE_LIMIT_WINDOW_MS = 10_000;
+const DEFAULT_REACTION_RATE_LIMIT_MAX = 30;
+
 const DEFAULT_PLAYBACK_RATE_LIMIT_WINDOW_MS = 10_000;
 const DEFAULT_PLAYBACK_RATE_LIMIT_MAX_COMMANDS = 30;
 
@@ -58,6 +64,8 @@ interface RealtimeOptions {
   corsOrigin: string;
   chatRateLimitWindowMs?: number;
   chatRateLimitMaxMessages?: number;
+  chatReactionRateLimitWindowMs?: number;
+  chatReactionRateLimitMax?: number;
   playbackRateLimitWindowMs?: number;
   playbackRateLimitMaxCommands?: number;
 }
@@ -81,6 +89,11 @@ export function attachRealtime(
     options.chatRateLimitWindowMs ?? DEFAULT_CHAT_RATE_LIMIT_WINDOW_MS;
   const chatRateLimitMaxMessages =
     options.chatRateLimitMaxMessages ?? DEFAULT_CHAT_RATE_LIMIT_MAX_MESSAGES;
+
+  const chatReactionRateLimitWindowMs =
+    options.chatReactionRateLimitWindowMs ?? DEFAULT_REACTION_RATE_LIMIT_WINDOW_MS;
+  const chatReactionRateLimitMax =
+    options.chatReactionRateLimitMax ?? DEFAULT_REACTION_RATE_LIMIT_MAX;
 
   const playbackRateLimitWindowMs =
     options.playbackRateLimitWindowMs ?? DEFAULT_PLAYBACK_RATE_LIMIT_WINDOW_MS;
@@ -172,6 +185,7 @@ export function attachRealtime(
     broadcastPeers(io, roomService, session.roomId);
 
     const recentChatMessageTimes: number[] = [];
+    const recentChatReactionTimes: number[] = [];
     const recentPlaybackCommandTimes: number[] = [];
 
     socket.on(SOCKET_EVENTS.CLOCK_SYNC, (payload, ack) => {
@@ -343,6 +357,7 @@ export function attachRealtime(
           socket.id,
           parsed.data.text ?? "",
           parsed.data.mediaId,
+          parsed.data.replyToId,
         );
       } catch (error) {
         respond({
@@ -363,6 +378,70 @@ export function attachRealtime(
 
       io.to(session.roomId).emit(SOCKET_EVENTS.CHAT_MESSAGE, message);
       respond({ ok: true, message });
+    });
+
+    socket.on(SOCKET_EVENTS.CHAT_REACTION, (payload, ack) => {
+      const respond = (response: ChatReactionAck) => {
+        ack?.(response);
+      };
+
+      const parsed = chatReactionPayloadSchema.safeParse(payload);
+
+      if (!parsed.success) {
+        respond({ ok: false, code: "INVALID_INPUT" });
+        return;
+      }
+
+      if (
+        !roomService.isCurrentSocket(
+          session.roomId,
+          session.participantId,
+          socket.id,
+        )
+      ) {
+        respond({ ok: false, code: "UNAUTHORIZED" });
+        return;
+      }
+
+      if (
+        !consumeSlidingWindow(
+          recentChatReactionTimes,
+          Date.now(),
+          chatReactionRateLimitWindowMs,
+          chatReactionRateLimitMax,
+        )
+      ) {
+        respond({ ok: false, code: "RATE_LIMITED" });
+        return;
+      }
+
+      let update: ChatReactionUpdate | null;
+
+      try {
+        update = roomService.toggleChatReaction(
+          session.roomId,
+          session.participantId,
+          socket.id,
+          parsed.data.messageId,
+          parsed.data.emoji,
+        );
+      } catch (error) {
+        respond({
+          ok: false,
+          code: error instanceof RoomError && error.code === "INVALID_INPUT"
+            ? "INVALID_INPUT"
+            : "INTERNAL",
+        });
+        return;
+      }
+
+      if (!update) {
+        respond({ ok: false, code: "UNAUTHORIZED" });
+        return;
+      }
+
+      io.to(session.roomId).emit(SOCKET_EVENTS.CHAT_REACTION, update);
+      respond({ ok: true, ...update });
     });
 
     const shareRoomId = session.roomId;

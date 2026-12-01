@@ -2,8 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   CHAT_HISTORY_LIMIT,
+  MAX_REPLY_PREVIEW_LENGTH,
   SOCKET_EVENTS,
+  truncateChatGraphemes,
+  type ChatMedia,
   type ChatMessage,
+  type ChatReaction,
+  type ChatReactionAck,
   type ChatSendAck,
   type PlaybackCommand,
   type PlaybackCommandAck,
@@ -56,16 +61,66 @@ const STATUS_STYLES: Record<ConnectionStatus, string> = {
   error: "border-rose-400/30 bg-rose-500/10 text-rose-300",
 };
 
+interface PendingOptimisticSend {
+  tempId: string;
+  text: string;
+  mediaId?: string;
+  replyToId?: string;
+}
+
+function applyMessageReactions(
+  messages: ChatMessage[],
+  messageId: string,
+  reactions: ChatReaction[] | undefined,
+): ChatMessage[] {
+  return messages.map((message) => {
+    if (message.id !== messageId) {
+      return message;
+    }
+
+    const { reactions: _previous, ...rest } = message;
+    return reactions && reactions.length > 0 ? { ...rest, reactions } : rest;
+  });
+}
+
+function toggleOptimisticReaction(
+  reactions: ChatReaction[] | undefined,
+  participantId: string,
+  participantName: string,
+  emoji: string,
+): ChatReaction[] {
+  const existing = reactions ?? [];
+  const prior = existing.find((entry) => entry.participantId === participantId);
+  const withoutSelf = existing.filter((entry) => entry.participantId !== participantId);
+
+  if (prior && prior.emoji === emoji) {
+    return withoutSelf;
+  }
+
+  return [...withoutSelf, { emoji, participantId, participantName }];
+}
+
 export function Room({ roomId, session }: RoomProps) {
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
   const [participants, setParticipants] = useState<PublicParticipant[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [pendingMessageIds, setPendingMessageIds] = useState<Set<string>>(() => new Set());
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const [socket, setSocket] = useState<RoomSocket | null>(null);
   const socketRef = useRef<RoomSocket | null>(null);
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  const selfNameRef = useRef<string>("You");
+  const optimisticCounterRef = useRef(0);
+  const pendingSendsRef = useRef<PendingOptimisticSend[]>([]);
+  const uploadedMediaRef = useRef<Map<string, ChatMedia>>(new Map());
+  const reactionSeqRef = useRef<Map<string, number>>(new Map());
+  messagesRef.current = messages;
+  if (snapshot?.self.displayName) {
+    selfNameRef.current = snapshot.self.displayName;
+  }
   const { playback, applyUpdate } = useRoomPlayback(roomId, socket, snapshot);
   const { bridge, sendCommand: sendBridgeCommand } = useRoomBridge(roomId, socket);
   const stream = useRoomStream(socket);
@@ -80,10 +135,14 @@ export function Room({ roomId, session }: RoomProps) {
   useEffect(() => () => mediaLoader.dispose(), [mediaLoader]);
 
   const handleUploadImage = useCallback(
-    (
+    async (
       file: File,
       options: { onProgress: (fraction: number) => void; signal: AbortSignal },
-    ) => uploadChatImage(roomId, session.token, file, options),
+    ) => {
+      const media = await uploadChatImage(roomId, session.token, file, options);
+      uploadedMediaRef.current.set(media.id, media);
+      return media;
+    },
     [roomId, session.token],
   );
 
@@ -138,6 +197,9 @@ export function Room({ roomId, session }: RoomProps) {
     });
 
     roomSocket.on(SOCKET_EVENTS.ROOM_SNAPSHOT, (nextSnapshot) => {
+      pendingSendsRef.current = [];
+      reactionSeqRef.current.clear();
+      setPendingMessageIds((current) => (current.size === 0 ? current : new Set()));
       setSnapshot(nextSnapshot);
       setParticipants(nextSnapshot.participants);
       setMessages(nextSnapshot.messages);
@@ -150,14 +212,54 @@ export function Room({ roomId, session }: RoomProps) {
     });
 
     roomSocket.on(SOCKET_EVENTS.CHAT_MESSAGE, (message) => {
+      let matchedTempId: string | null = null;
+
+      if (message.senderId === session.participantId && pendingSendsRef.current.length > 0) {
+        const matchIndex = pendingSendsRef.current.findIndex(
+          (entry) =>
+            entry.text === message.text &&
+            entry.mediaId === message.media?.id &&
+            entry.replyToId === message.replyTo?.id,
+        );
+
+        if (matchIndex >= 0) {
+          matchedTempId = pendingSendsRef.current[matchIndex]!.tempId;
+          pendingSendsRef.current.splice(matchIndex, 1);
+          const resolvedTempId = matchedTempId;
+          setPendingMessageIds((current) => {
+            if (!current.has(resolvedTempId)) {
+              return current;
+            }
+
+            const next = new Set(current);
+            next.delete(resolvedTempId);
+            return next;
+          });
+        }
+      }
+
       setMessages((current) => {
         if (current.some((existing) => existing.id === message.id)) {
-          return current;
+          return matchedTempId
+            ? current.filter((existing) => existing.id !== matchedTempId)
+            : current;
+        }
+
+        if (matchedTempId && current.some((existing) => existing.id === matchedTempId)) {
+          return current.map((existing) =>
+            existing.id === matchedTempId ? message : existing,
+          );
         }
 
         const next = [...current, message];
         return next.length > CHAT_HISTORY_LIMIT ? next.slice(-CHAT_HISTORY_LIMIT) : next;
       });
+    });
+
+    roomSocket.on(SOCKET_EVENTS.CHAT_REACTION, (update) => {
+      setMessages((current) =>
+        applyMessageReactions(current, update.messageId, update.reactions),
+      );
     });
 
     return () => {
@@ -166,38 +268,181 @@ export function Room({ roomId, session }: RoomProps) {
       socketRef.current = null;
       setSocket((current) => (current === roomSocket ? null : current));
     };
-  }, [roomId, session.token]);
+  }, [roomId, session.participantId, session.token]);
 
-  function sendChatMessage(text: string, mediaId?: string): Promise<ChatSendAck> {
-    const socket = socketRef.current;
+  const sendChatMessage = useCallback(
+    (text: string, mediaId?: string, replyToId?: string): Promise<ChatSendAck> => {
+      const activeSocket = socketRef.current;
 
-    if (!socket?.connected) {
-      return Promise.resolve({ ok: false, code: "UNAUTHORIZED" });
-    }
-
-    return new Promise((resolve) => {
-      let settled = false;
-      const timer = window.setTimeout(() => {
-        finish({ ok: false, code: "INTERNAL" });
-      }, 5_000);
-
-      function finish(ack: ChatSendAck) {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-        window.clearTimeout(timer);
-        resolve(ack);
+      if (!activeSocket?.connected) {
+        return Promise.resolve({ ok: false, code: "UNAUTHORIZED" });
       }
 
-      socket.emit(
-        SOCKET_EVENTS.CHAT_MESSAGE,
-        mediaId ? { text, mediaId } : { text },
-        finish,
+      const tempId = `optimistic-${++optimisticCounterRef.current}`;
+      const cachedMedia = mediaId ? uploadedMediaRef.current.get(mediaId) : undefined;
+      const replyTarget = replyToId
+        ? messagesRef.current.find((entry) => entry.id === replyToId)
+        : undefined;
+
+      const optimisticMessage: ChatMessage = {
+        id: tempId,
+        senderId: session.participantId,
+        senderName: selfNameRef.current,
+        text,
+        sentAt: new Date().toISOString(),
+        ...(cachedMedia ? { media: cachedMedia } : {}),
+        ...(replyTarget
+          ? {
+              replyTo: {
+                id: replyTarget.id,
+                senderId: replyTarget.senderId,
+                senderName: replyTarget.senderName,
+                text: truncateChatGraphemes(replyTarget.text, MAX_REPLY_PREVIEW_LENGTH),
+                hasMedia: Boolean(replyTarget.media),
+              },
+            }
+          : {}),
+      };
+
+      pendingSendsRef.current.push({ tempId, text, mediaId, replyToId });
+      setPendingMessageIds((current) => {
+        const next = new Set(current);
+        next.add(tempId);
+        return next;
+      });
+      setMessages((current) => {
+        const next = [...current, optimisticMessage];
+        return next.length > CHAT_HISTORY_LIMIT ? next.slice(-CHAT_HISTORY_LIMIT) : next;
+      });
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          finish({ ok: false, code: "INTERNAL" });
+        }, 5_000);
+
+        function clearPending() {
+          const index = pendingSendsRef.current.findIndex((entry) => entry.tempId === tempId);
+
+          if (index >= 0) {
+            pendingSendsRef.current.splice(index, 1);
+          }
+
+          setPendingMessageIds((current) => {
+            if (!current.has(tempId)) {
+              return current;
+            }
+
+            const next = new Set(current);
+            next.delete(tempId);
+            return next;
+          });
+        }
+
+        function finish(ack: ChatSendAck) {
+          if (settled) {
+            return;
+          }
+
+          settled = true;
+          window.clearTimeout(timer);
+          clearPending();
+
+          if (ack.ok) {
+            setMessages((current) => {
+              const hasCanonical = current.some((entry) => entry.id === ack.message.id);
+
+              if (hasCanonical) {
+                return current.filter((entry) => entry.id !== tempId);
+              }
+
+              if (current.some((entry) => entry.id === tempId)) {
+                return current.map((entry) => (entry.id === tempId ? ack.message : entry));
+              }
+
+              const next = [...current, ack.message];
+              return next.length > CHAT_HISTORY_LIMIT ? next.slice(-CHAT_HISTORY_LIMIT) : next;
+            });
+          } else {
+            setMessages((current) => current.filter((entry) => entry.id !== tempId));
+          }
+
+          resolve(ack);
+        }
+
+        activeSocket.emit(
+          SOCKET_EVENTS.CHAT_MESSAGE,
+          {
+            text,
+            ...(mediaId ? { mediaId } : {}),
+            ...(replyToId ? { replyToId } : {}),
+          },
+          finish,
+        );
+      });
+    },
+    [session.participantId],
+  );
+
+  const reactToMessage = useCallback(
+    (messageId: string, emoji: string): Promise<ChatReactionAck> => {
+      const activeSocket = socketRef.current;
+
+      if (!activeSocket?.connected) {
+        return Promise.resolve({ ok: false, code: "UNAUTHORIZED" });
+      }
+
+      const nextSeq = (reactionSeqRef.current.get(messageId) ?? 0) + 1;
+      reactionSeqRef.current.set(messageId, nextSeq);
+
+      const previousReactions = messagesRef.current.find(
+        (entry) => entry.id === messageId,
+      )?.reactions;
+      const optimisticReactions = toggleOptimisticReaction(
+        previousReactions,
+        session.participantId,
+        selfNameRef.current,
+        emoji,
       );
-    });
-  }
+
+      setMessages((current) =>
+        applyMessageReactions(current, messageId, optimisticReactions),
+      );
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          finish({ ok: false, code: "INTERNAL" });
+        }, 5_000);
+
+        function finish(ack: ChatReactionAck) {
+          if (settled) {
+            return;
+          }
+
+          settled = true;
+          window.clearTimeout(timer);
+
+          if (reactionSeqRef.current.get(messageId) === nextSeq) {
+            if (ack.ok) {
+              setMessages((current) =>
+                applyMessageReactions(current, ack.messageId, ack.reactions),
+              );
+            } else {
+              setMessages((current) =>
+                applyMessageReactions(current, messageId, previousReactions),
+              );
+            }
+          }
+
+          resolve(ack);
+        }
+
+        activeSocket.emit(SOCKET_EVENTS.CHAT_REACTION, { messageId, emoji }, finish);
+      });
+    },
+    [session.participantId],
+  );
 
   function handleLeave() {
     const socket = socketRef.current;
@@ -355,8 +600,10 @@ export function Room({ roomId, session }: RoomProps) {
                 selfId={session.participantId}
                 connected={status === "connected"}
                 onSend={sendChatMessage}
+                onReact={reactToMessage}
                 onUploadImage={handleUploadImage}
                 loadImageUrl={mediaLoader.load}
+                pendingMessageIds={pendingMessageIds}
               />
             </div>
           </div>

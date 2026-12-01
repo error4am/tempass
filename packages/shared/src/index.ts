@@ -7,7 +7,9 @@ export const MIN_PASSWORD_LENGTH = 4;
 export const MAX_PASSWORD_LENGTH = 64;
 export const ROOM_ID_LENGTH = 22;
 export const MAX_CHAT_MESSAGE_LENGTH = 500;
+export const MAX_REPLY_PREVIEW_LENGTH = 140;
 export const CHAT_HISTORY_LIMIT = 100;
+export const CHAT_QUICK_REACTIONS = ["❤️", "😂", "😮", "😢", "🔥", "👍"] as const;
 export const YOUTUBE_VIDEO_ID_LENGTH = 11;
 export const MAX_PLAYBACK_POSITION_SECONDS = 86_400;
 
@@ -113,8 +115,45 @@ export function splitChatGraphemes(value: string): string[] {
   return Array.from(value);
 }
 
+const ASCII_SINGLE_GRAPHEME_PATTERN = /^[\u0000-\u000C\u000E-\u007F]*$/;
+
 export function countChatGraphemes(value: string): number {
+  if (ASCII_SINGLE_GRAPHEME_PATTERN.test(value)) {
+    return value.length;
+  }
+
   return splitChatGraphemes(value).length;
+}
+
+export function truncateChatGraphemes(value: string, maxLength: number): string {
+  const graphemes = splitChatGraphemes(value);
+
+  if (graphemes.length <= maxLength) {
+    return value;
+  }
+
+  return `${graphemes.slice(0, Math.max(0, maxLength - 1)).join("")}…`;
+}
+
+const SINGLE_EMOJI_PATTERN =
+  /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u;
+
+export function isSingleEmoji(value: string): boolean {
+  if (value.length === 0 || value.length > 32 || value.trim() !== value) {
+    return false;
+  }
+
+  if (/[\u0000-\u001F\u007F]/.test(value)) {
+    return false;
+  }
+
+  const graphemes = splitChatGraphemes(value);
+
+  if (graphemes.length !== 1) {
+    return false;
+  }
+
+  return SINGLE_EMOJI_PATTERN.test(graphemes[0] ?? "");
 }
 
 export const chatMessageTextSchema = z
@@ -126,6 +165,10 @@ export const chatMessageTextSchema = z
   .refine((value) => !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(value), {
     message: "Message contains invalid characters",
   });
+
+export const chatMessageIdSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{1,64}$/, "Invalid message ID");
 
 export const chatMediaIdSchema = z
   .string()
@@ -147,6 +190,28 @@ export const chatMediaResponseSchema = z.object({
 
 export type ChatMediaResponse = z.infer<typeof chatMediaResponseSchema>;
 
+export const chatReplyPreviewSchema = z.object({
+  id: chatMessageIdSchema,
+  senderId: z.string().min(1),
+  senderName: displayNameSchema,
+  text: chatMessageTextSchema,
+  hasMedia: z.boolean(),
+});
+
+export type ChatReplyPreview = z.infer<typeof chatReplyPreviewSchema>;
+
+export const chatReactionEmojiSchema = z
+  .string()
+  .refine(isSingleEmoji, { message: "Reaction must be a single emoji" });
+
+export const chatReactionSchema = z.object({
+  emoji: chatReactionEmojiSchema,
+  participantId: z.string().min(1),
+  participantName: displayNameSchema,
+});
+
+export type ChatReaction = z.infer<typeof chatReactionSchema>;
+
 export const chatMessageSchema = z.object({
   id: z.string().min(1),
   senderId: z.string().min(1),
@@ -154,6 +219,8 @@ export const chatMessageSchema = z.object({
   text: chatMessageTextSchema,
   sentAt: z.iso.datetime(),
   media: chatMediaSchema.optional(),
+  replyTo: chatReplyPreviewSchema.optional(),
+  reactions: z.array(chatReactionSchema).optional(),
 });
 
 export type ChatMessage = z.infer<typeof chatMessageSchema>;
@@ -162,6 +229,7 @@ export const sendChatMessagePayloadSchema = z
   .object({
     text: chatMessageTextSchema.optional(),
     mediaId: chatMediaIdSchema.optional(),
+    replyToId: chatMessageIdSchema.optional(),
   })
   .strict()
   .superRefine((payload, context) => {
@@ -197,6 +265,42 @@ export const chatSendAckSchema = z.discriminatedUnion("ok", [
 ]);
 
 export type ChatSendAck = z.infer<typeof chatSendAckSchema>;
+
+export const chatReactionPayloadSchema = z
+  .object({
+    messageId: chatMessageIdSchema,
+    emoji: chatReactionEmojiSchema,
+  })
+  .strict();
+
+export type ChatReactionPayload = z.infer<typeof chatReactionPayloadSchema>;
+
+export const chatReactionUpdateSchema = z
+  .object({
+    messageId: chatMessageIdSchema,
+    reactions: z.array(chatReactionSchema),
+  })
+  .strict();
+
+export type ChatReactionUpdate = z.infer<typeof chatReactionUpdateSchema>;
+
+export const chatReactionAckSchema = z.discriminatedUnion("ok", [
+  z
+    .object({
+      ok: z.literal(true),
+      messageId: chatMessageIdSchema,
+      reactions: z.array(chatReactionSchema),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      code: z.enum(chatErrorCodes),
+    })
+    .strict(),
+]);
+
+export type ChatReactionAck = z.infer<typeof chatReactionAckSchema>;
 
 export const youtubeVideoIdSchema = z
   .string()
@@ -604,6 +708,7 @@ export const SOCKET_EVENTS = {
   PRESENCE_UPDATE: "presence:update",
   ROOM_LEAVE: "room:leave",
   CHAT_MESSAGE: "chat:message",
+  CHAT_REACTION: "chat:reaction",
   PLAYBACK_COMMAND: "playback:command",
   PLAYBACK_STATE: "playback:state",
   CLOCK_SYNC: "clock:sync",
@@ -619,6 +724,7 @@ export const SOCKET_EVENTS = {
 export interface ClientToServerEvents {
   "room:leave": (payload: unknown, ack?: (response: LeaveRoomAck) => void) => void;
   "chat:message": (payload: unknown, ack?: (response: ChatSendAck) => void) => void;
+  "chat:reaction": (payload: unknown, ack?: (response: ChatReactionAck) => void) => void;
   "playback:command": (
     payload: unknown,
     ack?: (response: PlaybackCommandAck) => void,
@@ -635,6 +741,7 @@ export interface ServerToClientEvents {
   "room:snapshot": (snapshot: RoomSnapshot) => void;
   "presence:update": (update: PresenceUpdate) => void;
   "chat:message": (message: ChatMessage) => void;
+  "chat:reaction": (update: ChatReactionUpdate) => void;
   "playback:state": (update: PlaybackUpdate) => void;
   "bridge:state": (state: BridgeState | null) => void;
   "bridge:command": (command: BridgeCommand) => void;

@@ -1,6 +1,8 @@
 import type {
   BridgeState,
   ChatMessage,
+  ChatReactionAck,
+  ChatReactionUpdate,
   ChatSendAck,
   ClientToServerEvents,
   ClockSyncAck,
@@ -115,6 +117,46 @@ export function sendChatMessage(socket: TestSocket, payload: unknown): Promise<C
     }, DEFAULT_TIMEOUT_MS);
 
     socket.emit("chat:message", payload, (ack) => {
+      clearTimeout(timer);
+      resolve(ack);
+    });
+  });
+}
+
+export function waitForChatReaction(
+  socket: TestSocket,
+  predicate: (update: ChatReactionUpdate) => boolean = () => true,
+): Promise<ChatReactionUpdate> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.off("chat:reaction", onReaction);
+      reject(new Error("Timed out waiting for a matching chat:reaction"));
+    }, DEFAULT_TIMEOUT_MS);
+
+    const onReaction = (update: ChatReactionUpdate) => {
+      if (!predicate(update)) {
+        return;
+      }
+
+      clearTimeout(timer);
+      socket.off("chat:reaction", onReaction);
+      resolve(update);
+    };
+
+    socket.on("chat:reaction", onReaction);
+  });
+}
+
+export function sendChatReaction(
+  socket: TestSocket,
+  payload: unknown,
+): Promise<ChatReactionAck> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("Timed out waiting for chat reaction acknowledgement"));
+    }, DEFAULT_TIMEOUT_MS);
+
+    socket.emit("chat:reaction", payload, (ack) => {
       clearTimeout(timer);
       resolve(ack);
     });

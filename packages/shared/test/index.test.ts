@@ -3,15 +3,20 @@ import { describe, expect, it } from "vitest";
 
 import {
   APP_NAME,
+  CHAT_QUICK_REACTIONS,
   MAX_CHAT_MESSAGE_LENGTH,
   MAX_PLAYBACK_POSITION_SECONDS,
   chatMessageSchema,
   chatMessageTextSchema,
+  chatReactionAckSchema,
+  chatReactionPayloadSchema,
+  chatReactionUpdateSchema,
   chatSendAckSchema,
   clockSyncAckSchema,
   countChatGraphemes,
   clockSyncRequestSchema,
   healthResponseSchema,
+  isSingleEmoji,
   playbackCommandAckSchema,
   playbackCommandSchema,
   playbackStateSchema,
@@ -19,6 +24,7 @@ import {
   playbackUpdateSchema,
   sendChatMessagePayloadSchema,
   splitChatGraphemes,
+  truncateChatGraphemes,
   youtubeVideoIdSchema,
 } from "../src/index";
 
@@ -118,6 +124,105 @@ describe("chat contracts", () => {
     ).toBe(false);
     expect(chatSendAckSchema.parse({ ok: true, message })).toEqual({ ok: true, message });
     expect(chatSendAckSchema.parse({ ok: false, code: "RATE_LIMITED" })).toEqual({
+      ok: false,
+      code: "RATE_LIMITED",
+    });
+  });
+
+  it("validates reply payloads, reply previews, and grapheme truncation", () => {
+    expect(
+      sendChatMessagePayloadSchema.parse({
+        text: "sounds good",
+        replyToId: "message-1",
+      }),
+    ).toEqual({
+      text: "sounds good",
+      replyToId: "message-1",
+    });
+    expect(
+      sendChatMessagePayloadSchema.safeParse({
+        text: "bad id",
+        replyToId: "not valid!",
+      }).success,
+    ).toBe(false);
+
+    expect(truncateChatGraphemes("hello", 5)).toBe("hello");
+    expect(truncateChatGraphemes("hello world", 6)).toBe("hello…");
+    expect(truncateChatGraphemes("😀👨‍👩‍👧‍👦🎉🔥", 3)).toBe("😀👨‍👩‍👧‍👦…");
+
+    const replyMessage = {
+      id: "message-2",
+      senderId: "participant-sam",
+      senderName: "Sam",
+      text: "Me too!",
+      sentAt: "2026-01-02T03:05:00.000Z",
+      replyTo: {
+        id: "message-1",
+        senderId: "participant-alex",
+        senderName: "Alex",
+        text: "Loved that scene",
+        hasMedia: false,
+      },
+      reactions: [
+        {
+          emoji: "❤️",
+          participantId: "participant-alex",
+          participantName: "Alex",
+        },
+      ],
+    };
+
+    expect(chatMessageSchema.safeParse(replyMessage).success).toBe(true);
+  });
+
+  it("validates single-emoji reactions and reaction socket payloads", () => {
+    for (const emoji of [...CHAT_QUICK_REACTIONS, "👨‍👩‍👧‍👦", "🇺🇸", "👍🏽", "1️⃣", "❤️‍🔥"]) {
+      expect(isSingleEmoji(emoji)).toBe(true);
+    }
+
+    for (const invalid of ["", " ", "a", "hi", "1", "😀😀", "❤️ ", "\n"]) {
+      expect(isSingleEmoji(invalid)).toBe(false);
+    }
+
+    expect(
+      chatReactionPayloadSchema.parse({
+        messageId: "message-1",
+        emoji: "❤️",
+      }),
+    ).toEqual({ messageId: "message-1", emoji: "❤️" });
+
+    expect(
+      chatReactionPayloadSchema.safeParse({
+        messageId: "message-1",
+        emoji: "not-emoji",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      chatReactionPayloadSchema.safeParse({
+        messageId: "message-1",
+        emoji: "❤️",
+        participantId: "forged",
+      }).success,
+    ).toBe(false);
+
+    const update = {
+      messageId: "message-1",
+      reactions: [
+        {
+          emoji: "😂",
+          participantId: "participant-alex",
+          participantName: "Alex",
+        },
+      ],
+    };
+
+    expect(chatReactionUpdateSchema.parse(update)).toEqual(update);
+    expect(chatReactionAckSchema.parse({ ok: true, ...update })).toEqual({
+      ok: true,
+      ...update,
+    });
+    expect(chatReactionAckSchema.parse({ ok: false, code: "RATE_LIMITED" })).toEqual({
       ok: false,
       code: "RATE_LIMITED",
     });

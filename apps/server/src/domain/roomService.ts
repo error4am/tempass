@@ -2,12 +2,18 @@ import {
   CHAT_HISTORY_LIMIT,
   GLOBAL_MEDIA_MAX_BYTES,
   MAX_CHAT_IMAGE_BYTES,
+  MAX_REPLY_PREVIEW_LENGTH,
   ROOM_MEDIA_MAX_BYTES,
   chatMessageTextSchema,
+  chatReactionEmojiSchema,
   playbackUpdateCommandSchema,
+  truncateChatGraphemes,
   youtubeVideoIdSchema,
   type ChatMedia,
   type ChatMessage,
+  type ChatReaction,
+  type ChatReactionUpdate,
+  type ChatReplyPreview,
   type CreateRoomRequest,
   type JoinRoomRequest,
   type PlaybackState,
@@ -55,6 +61,17 @@ function createIdlePlayback(now: number): PlaybackState {
     rate: 1,
     updatedAt: now,
     revision: 0,
+  };
+}
+
+function cloneChatMessage(message: ChatMessage): ChatMessage {
+  return {
+    ...message,
+    ...(message.media ? { media: { ...message.media } } : {}),
+    ...(message.replyTo ? { replyTo: { ...message.replyTo } } : {}),
+    ...(message.reactions && message.reactions.length > 0
+      ? { reactions: message.reactions.map((reaction) => ({ ...reaction })) }
+      : {}),
   };
 }
 
@@ -176,7 +193,7 @@ export class RoomService {
       room: this.toPublicRoom(room),
       self: this.toPublicParticipant(participant),
       participants: this.listParticipants(room),
-      messages: [...room.messages],
+      messages: room.messages.map(cloneChatMessage),
       playback: { ...room.playback },
       serverTime: this.now(),
     };
@@ -184,7 +201,7 @@ export class RoomService {
 
   getChatHistory(roomId: string): ChatMessage[] | null {
     const room = this.getActiveRoom(roomId);
-    return room ? [...room.messages] : null;
+    return room ? room.messages.map(cloneChatMessage) : null;
   }
 
   getPlayback(roomId: string): PlaybackState | null {
@@ -302,6 +319,7 @@ export class RoomService {
     socketId: string,
     text: string,
     mediaId?: string,
+    replyToId?: string,
   ): ChatMessage | null {
     const current = this.getCurrentParticipant(roomId, participantId, socketId);
 
@@ -334,6 +352,24 @@ export class RoomService {
       };
     }
 
+    let replyTo: ChatReplyPreview | undefined;
+
+    if (replyToId !== undefined) {
+      const target = room.messages.find((entry) => entry.id === replyToId);
+
+      if (!target) {
+        throw new RoomError("INVALID_INPUT", "Replied message was not found");
+      }
+
+      replyTo = {
+        id: target.id,
+        senderId: target.senderId,
+        senderName: target.senderName,
+        text: truncateChatGraphemes(target.text, MAX_REPLY_PREVIEW_LENGTH),
+        hasMedia: Boolean(target.media),
+      };
+    }
+
     const message: ChatMessage = {
       id: createMessageId(),
       senderId: participant.id,
@@ -341,6 +377,7 @@ export class RoomService {
       text: parsedText.data,
       sentAt: new Date(this.now()).toISOString(),
       ...(media ? { media } : {}),
+      ...(replyTo ? { replyTo } : {}),
     };
 
     room.messages.push(message);
@@ -349,7 +386,61 @@ export class RoomService {
       room.messages.splice(0, room.messages.length - this.chatHistoryLimit);
     }
 
-    return message;
+    return cloneChatMessage(message);
+  }
+
+  toggleChatReaction(
+    roomId: string,
+    participantId: string,
+    socketId: string,
+    messageId: string,
+    emoji: string,
+  ): ChatReactionUpdate | null {
+    const current = this.getCurrentParticipant(roomId, participantId, socketId);
+
+    if (!current) {
+      return null;
+    }
+
+    const parsedEmoji = chatReactionEmojiSchema.safeParse(emoji);
+
+    if (!parsedEmoji.success) {
+      throw new RoomError("INVALID_INPUT", "Invalid reaction emoji");
+    }
+
+    const { room, participant } = current;
+    const message = room.messages.find((entry) => entry.id === messageId);
+
+    if (!message) {
+      throw new RoomError("INVALID_INPUT", "Message not found");
+    }
+
+    const existing = message.reactions ?? [];
+    const prior = existing.find((entry) => entry.participantId === participant.id);
+    const withoutSelf = existing.filter((entry) => entry.participantId !== participant.id);
+
+    const next: ChatReaction[] =
+      prior && prior.emoji === parsedEmoji.data
+        ? withoutSelf
+        : [
+            ...withoutSelf,
+            {
+              emoji: parsedEmoji.data,
+              participantId: participant.id,
+              participantName: participant.displayName,
+            },
+          ];
+
+    if (next.length > 0) {
+      message.reactions = next;
+    } else {
+      delete message.reactions;
+    }
+
+    return {
+      messageId: message.id,
+      reactions: next.map((entry) => ({ ...entry })),
+    };
   }
 
   getPresence(roomId: string): PresenceUpdate | null {
