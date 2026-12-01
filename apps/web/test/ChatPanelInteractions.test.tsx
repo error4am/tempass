@@ -332,4 +332,144 @@ describe("ChatPanel replies and reactions", () => {
       expect(input.value).toBe("");
     });
   });
+
+  it("renders typing indicators and emits throttled typing updates from the composer", () => {
+    vi.useFakeTimers();
+
+    try {
+      const onTypingChange = vi.fn();
+
+      const { rerender } = render(
+        <ChatPanel
+          messages={MESSAGES}
+          selfId="participant-alex"
+          connected
+          onSend={vi.fn().mockResolvedValue(ACCEPTED_SEND)}
+          typingUsers={[{ id: "participant-sam", name: "Sam" }]}
+          onTypingChange={onTypingChange}
+        />,
+      );
+
+      expect(screen.getByRole("status", { name: "Typing indicator" }).textContent).toContain(
+        "Sam is typing…",
+      );
+
+      const input = screen.getByLabelText("Message") as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "h" } });
+      fireEvent.change(input, { target: { value: "he" } });
+      fireEvent.change(input, { target: { value: "hey" } });
+
+      // Throttled: only one typing: true emitted during rapid keystrokes
+      expect(onTypingChange).toHaveBeenCalledTimes(1);
+      expect(onTypingChange).toHaveBeenLastCalledWith(true);
+
+      // Clearing draft stops typing immediately
+      fireEvent.change(input, { target: { value: "" } });
+      expect(onTypingChange).toHaveBeenLastCalledWith(false);
+
+      // Typing again then going idle stops typing after timeout
+      fireEvent.change(input, { target: { value: "still here" } });
+      expect(onTypingChange).toHaveBeenLastCalledWith(true);
+
+      vi.advanceTimersByTime(2_600);
+      expect(onTypingChange).toHaveBeenLastCalledWith(false);
+
+      // Multiple typers label
+      rerender(
+        <ChatPanel
+          messages={MESSAGES}
+          selfId="participant-alex"
+          connected
+          onSend={vi.fn().mockResolvedValue(ACCEPTED_SEND)}
+          typingUsers={[
+            { id: "participant-sam", name: "Sam" },
+            { id: "participant-cara", name: "Cara" },
+          ]}
+          onTypingChange={onTypingChange}
+        />,
+      );
+
+      expect(screen.getByRole("status", { name: "Typing indicator" }).textContent).toContain(
+        "Sam and Cara are typing…",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a jump-to-latest pill for unread messages when scrolled up and toggles notification sound", () => {
+    const onToggleSound = vi.fn();
+    const { rerender } = render(
+      <ChatPanel
+        messages={MESSAGES}
+        selfId="participant-alex"
+        connected
+        onSend={vi.fn()}
+        soundEnabled
+        onToggleSound={onToggleSound}
+      />,
+    );
+
+    const muteButton = screen.getByRole("button", { name: "Mute chat notifications" });
+    expect(muteButton.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(muteButton);
+    expect(onToggleSound).toHaveBeenCalledTimes(1);
+
+    const log = screen.getByRole("log");
+    Object.defineProperties(log, {
+      scrollHeight: { configurable: true, value: 800 },
+      clientHeight: { configurable: true, value: 200 },
+    });
+
+    log.scrollTop = 0;
+    fireEvent.scroll(log);
+
+    const firstIncoming: ChatMessage = {
+      id: "message-3",
+      senderId: "participant-sam",
+      senderName: "Sam",
+      text: "Are you seeing this?",
+      sentAt: "2026-01-02T03:06:00.000Z",
+    };
+    const secondIncoming: ChatMessage = {
+      id: "message-4",
+      senderId: "participant-sam",
+      senderName: "Sam",
+      text: "Check the screen!",
+      sentAt: "2026-01-02T03:06:05.000Z",
+    };
+
+    rerender(
+      <ChatPanel
+        messages={[...MESSAGES, firstIncoming]}
+        selfId="participant-alex"
+        connected
+        onSend={vi.fn()}
+        soundEnabled={false}
+        onToggleSound={onToggleSound}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Jump to 1 new message" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Unmute chat notifications" })).toBeTruthy();
+
+    rerender(
+      <ChatPanel
+        messages={[...MESSAGES, firstIncoming, secondIncoming]}
+        selfId="participant-alex"
+        connected
+        onSend={vi.fn()}
+        soundEnabled={false}
+        onToggleSound={onToggleSound}
+      />,
+    );
+
+    const jumpPill = screen.getByRole("button", { name: "Jump to 2 new messages" });
+    expect(jumpPill.textContent).toContain("2 new messages");
+
+    fireEvent.click(jumpPill);
+
+    expect(log.scrollTop).toBe(800);
+    expect(screen.queryByRole("button", { name: /Jump to .* new message/ })).toBeNull();
+  });
 });

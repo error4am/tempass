@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  APP_NAME,
   CHAT_HISTORY_LIMIT,
   MAX_REPLY_PREVIEW_LENGTH,
   SOCKET_EVENTS,
@@ -16,7 +17,7 @@ import {
   type RoomSnapshot,
 } from "@tempass/shared";
 
-import { ChatPanel } from "../components/ChatPanel";
+import { ChatPanel, type TypingParticipant } from "../components/ChatPanel";
 import { CompanionCard } from "../components/CompanionCard";
 import {
   CheckIcon,
@@ -29,6 +30,11 @@ import {
 import { Shell } from "../components/Shell";
 import { WatchStage } from "../components/WatchStage";
 import { createChatMediaLoader, uploadChatImage } from "../lib/media";
+import {
+  playChatNotificationChime,
+  readChatSoundPreference,
+  writeChatSoundPreference,
+} from "../lib/notificationSound";
 import { roomErrorMessage } from "../lib/roomErrors";
 import { navigate } from "../lib/router";
 import { clearSession, type RoomSession } from "../lib/session";
@@ -100,11 +106,16 @@ function toggleOptimisticReaction(
   return [...withoutSelf, { emoji, participantId, participantName }];
 }
 
+const TYPING_EXPIRY_MS = 4_500;
+
 export function Room({ roomId, session }: RoomProps) {
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
   const [participants, setParticipants] = useState<PublicParticipant[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [pendingMessageIds, setPendingMessageIds] = useState<Set<string>>(() => new Set());
+  const [typingUsers, setTypingUsers] = useState<TypingParticipant[]>([]);
+  const [backgroundUnread, setBackgroundUnread] = useState(0);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readChatSoundPreference());
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -113,11 +124,14 @@ export function Room({ roomId, session }: RoomProps) {
   const socketRef = useRef<RoomSocket | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
   const selfNameRef = useRef<string>("You");
+  const soundEnabledRef = useRef(soundEnabled);
   const optimisticCounterRef = useRef(0);
   const pendingSendsRef = useRef<PendingOptimisticSend[]>([]);
   const uploadedMediaRef = useRef<Map<string, ChatMedia>>(new Map());
   const reactionSeqRef = useRef<Map<string, number>>(new Map());
+  const typingTimersRef = useRef<Map<string, number>>(new Map());
   messagesRef.current = messages;
+  soundEnabledRef.current = soundEnabled;
   if (snapshot?.self.displayName) {
     selfNameRef.current = snapshot.self.displayName;
   }
@@ -152,6 +166,48 @@ export function Room({ roomId, session }: RoomProps) {
     [applyUpdate, socket],
   );
 
+  const handleToggleSound = useCallback(() => {
+    setSoundEnabled((current) => {
+      const next = !current;
+      writeChatSoundPreference(next);
+      return next;
+    });
+  }, []);
+
+  const emitTyping = useCallback((typing: boolean) => {
+    const activeSocket = socketRef.current;
+
+    if (!activeSocket?.connected) {
+      return;
+    }
+
+    activeSocket.emit(SOCKET_EVENTS.CHAT_TYPING, { typing });
+  }, []);
+
+  useEffect(() => {
+    document.title = backgroundUnread > 0 ? `(${backgroundUnread}) ${APP_NAME}` : APP_NAME;
+
+    return () => {
+      document.title = APP_NAME;
+    };
+  }, [backgroundUnread]);
+
+  useEffect(() => {
+    const clearUnread = () => {
+      if (!document.hidden) {
+        setBackgroundUnread(0);
+      }
+    };
+
+    document.addEventListener("visibilitychange", clearUnread);
+    window.addEventListener("focus", clearUnread);
+
+    return () => {
+      document.removeEventListener("visibilitychange", clearUnread);
+      window.removeEventListener("focus", clearUnread);
+    };
+  }, []);
+
   const inviteUrl = `${window.location.origin}/join/${roomId}`;
 
   useEffect(() => {
@@ -162,12 +218,38 @@ export function Room({ roomId, session }: RoomProps) {
     setStatus("connecting");
     setErrorMessage(null);
 
+    const clearAllTyping = () => {
+      for (const timer of typingTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+
+      typingTimersRef.current.clear();
+      setTypingUsers((current) => (current.length === 0 ? current : []));
+    };
+
+    const removeTypingParticipant = (participantId: string) => {
+      const timer = typingTimersRef.current.get(participantId);
+
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        typingTimersRef.current.delete(participantId);
+      }
+
+      setTypingUsers((current) =>
+        current.some((entry) => entry.id === participantId)
+          ? current.filter((entry) => entry.id !== participantId)
+          : current,
+      );
+    };
+
     roomSocket.on("connect", () => {
       setStatus("connected");
       setErrorMessage(null);
     });
 
     roomSocket.on("disconnect", (reason) => {
+      clearAllTyping();
+
       if (reason === "io client disconnect") {
         return;
       }
@@ -197,6 +279,7 @@ export function Room({ roomId, session }: RoomProps) {
     });
 
     roomSocket.on(SOCKET_EVENTS.ROOM_SNAPSHOT, (nextSnapshot) => {
+      clearAllTyping();
       pendingSendsRef.current = [];
       reactionSeqRef.current.clear();
       setPendingMessageIds((current) => (current.size === 0 ? current : new Set()));
@@ -211,8 +294,65 @@ export function Room({ roomId, session }: RoomProps) {
       setParticipants(update.participants);
     });
 
+    roomSocket.on(SOCKET_EVENTS.CHAT_TYPING, (event) => {
+      if (event.participantId === session.participantId) {
+        return;
+      }
+
+      if (!event.typing) {
+        removeTypingParticipant(event.participantId);
+        return;
+      }
+
+      const existingTimer = typingTimersRef.current.get(event.participantId);
+
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+      }
+
+      typingTimersRef.current.set(
+        event.participantId,
+        window.setTimeout(() => {
+          removeTypingParticipant(event.participantId);
+        }, TYPING_EXPIRY_MS),
+      );
+
+      setTypingUsers((current) => {
+        const index = current.findIndex((entry) => entry.id === event.participantId);
+
+        if (index >= 0) {
+          if (current[index]?.name === event.participantName) {
+            return current;
+          }
+
+          return current.map((entry) =>
+            entry.id === event.participantId
+              ? { id: event.participantId, name: event.participantName }
+              : entry,
+          );
+        }
+
+        return [...current, { id: event.participantId, name: event.participantName }];
+      });
+    });
+
     roomSocket.on(SOCKET_EVENTS.CHAT_MESSAGE, (message) => {
       let matchedTempId: string | null = null;
+
+      if (message.senderId !== session.participantId) {
+        removeTypingParticipant(message.senderId);
+
+        const isTabInactive =
+          document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus());
+
+        if (document.hidden) {
+          setBackgroundUnread((count) => count + 1);
+        }
+
+        if (isTabInactive && soundEnabledRef.current) {
+          playChatNotificationChime();
+        }
+      }
 
       if (message.senderId === session.participantId && pendingSendsRef.current.length > 0) {
         const matchIndex = pendingSendsRef.current.findIndex(
@@ -263,6 +403,7 @@ export function Room({ roomId, session }: RoomProps) {
     });
 
     return () => {
+      clearAllTyping();
       roomSocket.removeAllListeners();
       roomSocket.disconnect();
       socketRef.current = null;
@@ -604,6 +745,10 @@ export function Room({ roomId, session }: RoomProps) {
                 onUploadImage={handleUploadImage}
                 loadImageUrl={mediaLoader.load}
                 pendingMessageIds={pendingMessageIds}
+                typingUsers={typingUsers}
+                onTypingChange={emitTyping}
+                soundEnabled={soundEnabled}
+                onToggleSound={handleToggleSound}
               />
             </div>
           </div>

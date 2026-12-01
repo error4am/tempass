@@ -294,6 +294,16 @@ export class RoomService {
     return this.getCurrentParticipant(roomId, participantId, socketId) !== null;
   }
 
+  getCurrentParticipantName(
+    roomId: string,
+    participantId: string,
+    socketId: string,
+  ): string | null {
+    return (
+      this.getCurrentParticipant(roomId, participantId, socketId)?.participant.displayName ?? null
+    );
+  }
+
   /** Socket ids of everyone currently connected as a participant in the room. */
   getParticipantSocketIds(roomId: string): string[] {
     const room = this.getActiveRoom(roomId);

@@ -4,6 +4,7 @@ import type {
   ChatReactionAck,
   ChatReactionUpdate,
   ChatSendAck,
+  ChatTypingEvent,
   ClientToServerEvents,
   ClockSyncAck,
   PlaybackCommandAck,
@@ -160,6 +161,30 @@ export function sendChatReaction(
       clearTimeout(timer);
       resolve(ack);
     });
+  });
+}
+
+export function waitForChatTyping(
+  socket: TestSocket,
+  predicate: (event: ChatTypingEvent) => boolean = () => true,
+): Promise<ChatTypingEvent> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.off("chat:typing", onTyping);
+      reject(new Error("Timed out waiting for a matching chat:typing"));
+    }, DEFAULT_TIMEOUT_MS);
+
+    const onTyping = (event: ChatTypingEvent) => {
+      if (!predicate(event)) {
+        return;
+      }
+
+      clearTimeout(timer);
+      socket.off("chat:typing", onTyping);
+      resolve(event);
+    };
+
+    socket.on("chat:typing", onTyping);
   });
 }
 

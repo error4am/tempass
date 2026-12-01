@@ -12,6 +12,8 @@ import {
   chatReactionPayloadSchema,
   chatReactionUpdateSchema,
   chatSendAckSchema,
+  chatTypingEventSchema,
+  chatTypingPayloadSchema,
   clockSyncAckSchema,
   countChatGraphemes,
   clockSyncRequestSchema,
@@ -225,6 +227,22 @@ describe("chat contracts", () => {
     expect(chatReactionAckSchema.parse({ ok: false, code: "RATE_LIMITED" })).toEqual({
       ok: false,
       code: "RATE_LIMITED",
+    });
+
+    expect(chatTypingPayloadSchema.parse({ typing: true })).toEqual({ typing: true });
+    expect(
+      chatTypingPayloadSchema.safeParse({ typing: true, participantId: "forged" }).success,
+    ).toBe(false);
+    expect(
+      chatTypingEventSchema.parse({
+        participantId: "participant-alex",
+        participantName: "Alex",
+        typing: false,
+      }),
+    ).toEqual({
+      participantId: "participant-alex",
+      participantName: "Alex",
+      typing: false,
     });
   });
 });

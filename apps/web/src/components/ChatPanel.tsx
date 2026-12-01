@@ -30,6 +30,9 @@ import { isEmojiOnlyMessage } from "../lib/emoji";
 import { chatErrorMessage, mediaErrorMessage } from "../lib/roomErrors";
 import { EmojiPicker } from "./EmojiPicker";
 import {
+  ArrowDownIcon,
+  BellIcon,
+  BellOffIcon,
   ChatBubbleIcon,
   ImageIcon,
   PlusIcon,
@@ -38,6 +41,11 @@ import {
   SmileIcon,
   XIcon,
 } from "./Icons";
+
+export interface TypingParticipant {
+  id: string;
+  name: string;
+}
 
 interface ChatPanelProps {
   messages: ChatMessage[];
@@ -51,6 +59,10 @@ interface ChatPanelProps {
   ) => Promise<ChatMedia>;
   loadImageUrl?: (mediaId: string) => Promise<string>;
   pendingMessageIds?: ReadonlySet<string>;
+  typingUsers?: ReadonlyArray<TypingParticipant>;
+  onTypingChange?: (typing: boolean) => void;
+  soundEnabled?: boolean;
+  onToggleSound?: () => void;
 }
 
 interface PendingImage {
@@ -77,6 +89,20 @@ interface ReactionGroup {
 
 const ACCEPTED_IMAGE_TYPES = CHAT_IMAGE_MIME_TYPES.join(",");
 const MAX_IMAGE_MEGABYTES = Math.round(MAX_CHAT_IMAGE_BYTES / (1024 * 1024));
+const TYPING_HEARTBEAT_MS = 2_000;
+const TYPING_IDLE_MS = 2_500;
+
+function formatTypingLabel(typingUsers: ReadonlyArray<TypingParticipant>): string {
+  if (typingUsers.length === 1) {
+    return `${typingUsers[0]!.name} is typing…`;
+  }
+
+  if (typingUsers.length === 2) {
+    return `${typingUsers[0]!.name} and ${typingUsers[1]!.name} are typing…`;
+  }
+
+  return "Several people are typing…";
+}
 
 const TIMESTAMP_FORMATTER = new Intl.DateTimeFormat(undefined, {
   month: "short",
@@ -153,16 +179,24 @@ export const ChatPanel = memo(function ChatPanel({
   onUploadImage,
   loadImageUrl,
   pendingMessageIds,
+  typingUsers,
+  onTypingChange,
+  soundEnabled = true,
+  onToggleSound,
 }: ChatPanelProps) {
   const [error, setError] = useState<string | null>(null);
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [reactionTray, setReactionTray] = useState<ReactionTrayState | null>(null);
   const [viewer, setViewer] = useState<ViewerImage | null>(null);
+  const [unreadCount, setUnreadCount] = useState(0);
   const [focusComposerSignal, setFocusComposerSignal] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
+  const prevLastMessageIdRef = useRef<string | null>(
+    messages.length > 0 ? (messages[messages.length - 1]?.id ?? null) : null,
+  );
   const messageRefs = useRef<Map<string, HTMLLIElement>>(new Map());
   const highlightTimer = useRef<number | null>(null);
   const reactionTrayRef = useRef<HTMLDivElement | null>(null);
@@ -174,16 +208,34 @@ export const ChatPanel = memo(function ChatPanel({
   );
 
   useEffect(() => {
-    if (!stickToBottom.current) {
+    const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+    const prevLastId = prevLastMessageIdRef.current;
+    prevLastMessageIdRef.current = lastMessage?.id ?? null;
+
+    if (stickToBottom.current) {
+      const container = scrollRef.current;
+
+      if (container) {
+        container.scrollTop = container.scrollHeight;
+      }
+
+      setUnreadCount((current) => (current === 0 ? current : 0));
       return;
     }
 
-    const container = scrollRef.current;
-
-    if (container) {
-      container.scrollTop = container.scrollHeight;
+    if (!lastMessage || lastMessage.id === prevLastId) {
+      return;
     }
-  }, [messages]);
+
+    // Count newly appended messages from other participants while scrolled up.
+    const prevIndex = prevLastId ? messages.findIndex((entry) => entry.id === prevLastId) : -1;
+    const appended = prevIndex >= 0 ? messages.slice(prevIndex + 1) : [lastMessage];
+    const incomingCount = appended.filter((entry) => entry.senderId !== selfId).length;
+
+    if (incomingCount > 0) {
+      setUnreadCount((current) => current + incomingCount);
+    }
+  }, [messages, selfId]);
 
   useEffect(() => {
     return () => {
@@ -265,8 +317,24 @@ export const ChatPanel = memo(function ChatPanel({
       return;
     }
 
-    stickToBottom.current =
+    const atBottom =
       container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+    stickToBottom.current = atBottom;
+
+    if (atBottom) {
+      setUnreadCount((current) => (current === 0 ? current : 0));
+    }
+  }
+
+  function scrollToLatest() {
+    const container = scrollRef.current;
+
+    stickToBottom.current = true;
+    setUnreadCount(0);
+
+    if (container) {
+      container.scrollTop = container.scrollHeight;
+    }
   }
 
   const setMessageNode = useCallback((messageId: string, node: HTMLLIElement | null) => {
@@ -384,9 +452,29 @@ export const ChatPanel = memo(function ChatPanel({
             Chat
           </h2>
         </div>
-        <span className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-[#8d8487]">
-          Recent messages only
-        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="font-mono text-[10px] uppercase tracking-wider text-[#8d8487]">
+            Recent messages only
+          </span>
+          {onToggleSound ? (
+            <button
+              type="button"
+              onClick={onToggleSound}
+              aria-label={soundEnabled ? "Mute chat notifications" : "Unmute chat notifications"}
+              aria-pressed={soundEnabled}
+              title={soundEnabled ? "Notification sound on" : "Notification sound muted"}
+              className={`inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.08] bg-[#1c1b1d] transition hover:bg-[#2a2a2c] ${
+                soundEnabled ? "text-[#e5e1e4]" : "text-[#6c666d]"
+              }`}
+            >
+              {soundEnabled ? (
+                <BellIcon className="h-3.5 w-3.5" />
+              ) : (
+                <BellOffIcon className="h-3.5 w-3.5" />
+              )}
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {!connected ? (
@@ -398,54 +486,84 @@ export const ChatPanel = memo(function ChatPanel({
         </p>
       ) : null}
 
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        role="log"
-        aria-live="polite"
-        aria-label="Chat messages"
-        className="chat-scroll min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain bg-[#131315]/70 px-3.5 py-3"
-      >
-        {messages.length === 0 ? (
-          <p className="px-1 py-8 text-center text-sm text-[#8d8487]">
-            No messages yet. Say hello.
-          </p>
-        ) : (
-          <ol className="flex min-w-0 flex-col gap-3">
-            {messages.map((message) => {
-              const isTrayOpen = reactionTray?.messageId === message.id;
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          role="log"
+          aria-live="polite"
+          aria-label="Chat messages"
+          className="chat-scroll min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain bg-[#131315]/70 px-3.5 py-3"
+        >
+          {messages.length === 0 ? (
+            <p className="px-1 py-8 text-center text-sm text-[#8d8487]">
+              No messages yet. Say hello.
+            </p>
+          ) : (
+            <ol className="flex min-w-0 flex-col gap-3">
+              {messages.map((message) => {
+                const isTrayOpen = reactionTray?.messageId === message.id;
 
-              return (
-                <ChatMessageRow
-                  key={message.id}
-                  message={message}
-                  selfId={selfId}
-                  connected={connected}
-                  canReact={Boolean(onReact)}
-                  isPending={pendingMessageIds?.has(message.id) ?? false}
-                  isHighlighted={highlightedMessageId === message.id}
-                  isTrayOpen={isTrayOpen}
-                  isTrayExpanded={isTrayOpen && reactionTray.expanded}
-                  replyTargetExists={
-                    message.replyTo ? messageIds.has(message.replyTo.id) : false
-                  }
-                  loadImageUrl={loadImageUrl}
-                  reactionTrayRef={reactionTrayRef}
-                  setMessageNode={setMessageNode}
-                  setTriggerNode={setTriggerNode}
-                  onReply={handleStartReply}
-                  onToggleReactionTray={handleToggleReactionTray}
-                  onExpandReactionTray={handleExpandReactionTray}
-                  onCloseReactionTray={handleCloseReactionTray}
-                  onReact={handleReact}
-                  onJumpToMessage={handleJumpToMessage}
-                  onOpenViewer={setViewer}
-                />
-              );
-            })}
-          </ol>
-        )}
+                return (
+                  <ChatMessageRow
+                    key={message.id}
+                    message={message}
+                    selfId={selfId}
+                    connected={connected}
+                    canReact={Boolean(onReact)}
+                    isPending={pendingMessageIds?.has(message.id) ?? false}
+                    isHighlighted={highlightedMessageId === message.id}
+                    isTrayOpen={isTrayOpen}
+                    isTrayExpanded={isTrayOpen && reactionTray.expanded}
+                    replyTargetExists={
+                      message.replyTo ? messageIds.has(message.replyTo.id) : false
+                    }
+                    loadImageUrl={loadImageUrl}
+                    reactionTrayRef={reactionTrayRef}
+                    setMessageNode={setMessageNode}
+                    setTriggerNode={setTriggerNode}
+                    onReply={handleStartReply}
+                    onToggleReactionTray={handleToggleReactionTray}
+                    onExpandReactionTray={handleExpandReactionTray}
+                    onCloseReactionTray={handleCloseReactionTray}
+                    onReact={handleReact}
+                    onJumpToMessage={handleJumpToMessage}
+                    onOpenViewer={setViewer}
+                  />
+                );
+              })}
+            </ol>
+          )}
+        </div>
+
+        {unreadCount > 0 ? (
+          <button
+            type="button"
+            onClick={scrollToLatest}
+            aria-label={`Jump to ${unreadCount} new ${unreadCount === 1 ? "message" : "messages"}`}
+            className="absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[#ff516a]/40 bg-[#201f22]/95 px-3 py-1.5 text-xs font-medium text-[#fff1f2] shadow-lg shadow-black/50 backdrop-blur-sm transition hover:bg-[#2a2a2c]"
+          >
+            <ArrowDownIcon className="h-3.5 w-3.5 text-[#ff516a]" />
+            <span>{unreadCount === 1 ? "1 new message" : `${unreadCount} new messages`}</span>
+          </button>
+        ) : null}
       </div>
+
+      {typingUsers && typingUsers.length > 0 ? (
+        <div
+          role="status"
+          aria-live="polite"
+          aria-label="Typing indicator"
+          className="flex shrink-0 items-center gap-2 border-t border-white/[0.04] bg-[#161518] px-3.5 py-1.5 text-xs text-[#b8afb2]"
+        >
+          <span aria-hidden="true" className="inline-flex items-center gap-0.5">
+            <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#ff516a] [animation-delay:0ms]" />
+            <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#ff516a] [animation-delay:150ms]" />
+            <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#ff516a] [animation-delay:300ms]" />
+          </span>
+          <span className="truncate">{formatTypingLabel(typingUsers)}</span>
+        </div>
+      ) : null}
 
       <ChatComposer
         selfId={selfId}
@@ -457,6 +575,7 @@ export const ChatPanel = memo(function ChatPanel({
         onClearReply={handleClearReply}
         onCancelReply={handleCancelReply}
         onRestoreReply={setReplyingTo}
+        onTypingChange={onTypingChange}
         onSend={onSend}
         onUploadImage={onUploadImage}
       />
@@ -800,6 +919,7 @@ interface ChatComposerProps {
   onClearReply: () => void;
   onCancelReply: () => void;
   onRestoreReply: (message: ChatMessage) => void;
+  onTypingChange?: (typing: boolean) => void;
   onSend: (text: string, mediaId?: string, replyToId?: string) => Promise<ChatSendAck>;
   onUploadImage?: (
     file: File,
@@ -817,6 +937,7 @@ const ChatComposer = memo(function ChatComposer({
   onClearReply,
   onCancelReply,
   onRestoreReply,
+  onTypingChange,
   onSend,
   onUploadImage,
 }: ChatComposerProps) {
@@ -838,10 +959,74 @@ const ChatComposer = memo(function ChatComposer({
   const draftRef = useRef(draft);
   const pendingImageRef = useRef(pendingImage);
   const replyingToRef = useRef(replyingTo);
+  const isTypingRef = useRef(false);
+  const lastTypingSentAtRef = useRef(0);
+  const typingIdleTimerRef = useRef<number | null>(null);
 
   draftRef.current = draft;
   pendingImageRef.current = pendingImage;
   replyingToRef.current = replyingTo;
+
+  const stopTyping = useCallback(
+    (emit = true) => {
+      if (typingIdleTimerRef.current !== null) {
+        window.clearTimeout(typingIdleTimerRef.current);
+        typingIdleTimerRef.current = null;
+      }
+
+      if (isTypingRef.current) {
+        isTypingRef.current = false;
+        lastTypingSentAtRef.current = 0;
+
+        if (emit) {
+          onTypingChange?.(false);
+        }
+      }
+    },
+    [onTypingChange],
+  );
+
+  const notifyTyping = useCallback(
+    (nextDraft: string) => {
+      if (!onTypingChange || !connected) {
+        return;
+      }
+
+      if (nextDraft.trim().length === 0) {
+        stopTyping(true);
+        return;
+      }
+
+      const now = Date.now();
+
+      if (!isTypingRef.current || now - lastTypingSentAtRef.current >= TYPING_HEARTBEAT_MS) {
+        isTypingRef.current = true;
+        lastTypingSentAtRef.current = now;
+        onTypingChange(true);
+      }
+
+      if (typingIdleTimerRef.current !== null) {
+        window.clearTimeout(typingIdleTimerRef.current);
+      }
+
+      typingIdleTimerRef.current = window.setTimeout(() => {
+        typingIdleTimerRef.current = null;
+
+        if (isTypingRef.current) {
+          isTypingRef.current = false;
+          lastTypingSentAtRef.current = 0;
+          onTypingChange(false);
+        }
+      }, TYPING_IDLE_MS);
+    },
+    [connected, onTypingChange, stopTyping],
+  );
+
+  useEffect(() => {
+    if (!connected) {
+      stopTyping(false);
+    }
+  }, [connected, stopTyping]);
 
   useEffect(() => {
     if (focusSignal > 0) {
@@ -866,6 +1051,7 @@ const ChatComposer = memo(function ChatComposer({
 
   useEffect(() => {
     return () => {
+      stopTyping(true);
       uploadController.current?.abort();
       uploadController.current = null;
 
@@ -874,7 +1060,7 @@ const ChatComposer = memo(function ChatComposer({
         previewUrl.current = null;
       }
     };
-  }, []);
+  }, [stopTyping]);
 
   function clearImage() {
     uploadController.current?.abort();
@@ -1055,9 +1241,10 @@ const ChatComposer = memo(function ChatComposer({
 
     setDraft(next);
     onError(null);
+    notifyTyping(next);
     setPendingCaret(start + char.length);
     input?.focus({ preventScroll: true });
-  }, [onError]);
+  }, [notifyTyping, onError]);
 
   async function submitMessage() {
     if (!connected) {
@@ -1087,6 +1274,7 @@ const ChatComposer = memo(function ChatComposer({
     const activeFile = pendingImage?.file ?? null;
 
     // Clear composer immediately so the user can keep typing without waiting on RTT.
+    stopTyping(true);
     setDraft("");
     draftRef.current = "";
     onClearReply();
@@ -1258,8 +1446,10 @@ const ChatComposer = memo(function ChatComposer({
           id="chat-input"
           value={draft}
           onChange={(event) => {
-            setDraft(event.target.value);
+            const nextValue = event.target.value;
+            setDraft(nextValue);
             onError(null);
+            notifyTyping(nextValue);
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}

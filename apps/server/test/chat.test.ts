@@ -11,6 +11,7 @@ import {
   type ChatReactionAck,
   type ChatReactionUpdate,
   type ChatSendAck,
+  type ChatTypingEvent,
   type LeaveRoomAck,
 } from "@tempass/shared";
 
@@ -24,6 +25,7 @@ import {
   sendChatReaction,
   waitForChatMessage,
   waitForChatReaction,
+  waitForChatTyping,
 } from "./helpers/socket";
 
 let currentRuntime: TestRuntime | undefined;
@@ -635,5 +637,53 @@ describe("room chat over Socket.IO", () => {
       ok: false,
       code: "UNAUTHORIZED",
     });
+  });
+
+  it("relays ephemeral typing events only to room peers and clears them on send or disconnect", async () => {
+    const test = await setup();
+    const { creator, first, second } = await createRoomWithTwoParticipants(test);
+    const otherRoom = await createRoomViaHttp(test.runtime.app, { displayName: "Bea" });
+    const other = await connectSocket(test.url, otherRoom.sessionToken);
+
+    const selfTypingEvents: ChatTypingEvent[] = [];
+    const otherRoomTypingEvents: ChatTypingEvent[] = [];
+    first.socket.on("chat:typing", (event) => selfTypingEvents.push(event));
+    other.socket.on("chat:typing", (event) => otherRoomTypingEvents.push(event));
+
+    // Peer receives typing: true with server-derived participant identity
+    const startTyping = waitForChatTyping(second.socket);
+    first.socket.emit("chat:typing", { typing: true });
+    expect(await startTyping).toEqual({
+      participantId: creator.participant.id,
+      participantName: "Alex",
+      typing: true,
+    });
+
+    // Sending a message automatically clears typing for the peer
+    const clearOnSend = waitForChatTyping(second.socket, (event) => !event.typing);
+    const sentAck = await sendChatMessage(first.socket, { text: "Done typing" });
+    expectAccepted(sentAck);
+    expect(await clearOnSend).toEqual({
+      participantId: creator.participant.id,
+      participantName: "Alex",
+      typing: false,
+    });
+
+    // Disconnecting while typing also clears typing for the peer
+    const typingAgain = waitForChatTyping(second.socket, (event) => event.typing);
+    first.socket.emit("chat:typing", { typing: true });
+    await typingAgain;
+
+    const clearOnDisconnect = waitForChatTyping(second.socket, (event) => !event.typing);
+    first.socket.disconnect();
+    expect(await clearOnDisconnect).toEqual({
+      participantId: creator.participant.id,
+      participantName: "Alex",
+      typing: false,
+    });
+
+    await delay(100);
+    expect(selfTypingEvents).toHaveLength(0);
+    expect(otherRoomTypingEvents).toHaveLength(0);
   });
 });

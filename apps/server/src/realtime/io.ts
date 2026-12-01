@@ -5,6 +5,7 @@ import {
   bridgeCommandSchema,
   bridgeStateReportSchema,
   chatReactionPayloadSchema,
+  chatTypingPayloadSchema,
   clockSyncRequestSchema,
   leaveRoomPayloadSchema,
   playbackCommandSchema,
@@ -56,6 +57,9 @@ const DEFAULT_CHAT_RATE_LIMIT_MAX_MESSAGES = 10;
 
 const DEFAULT_REACTION_RATE_LIMIT_WINDOW_MS = 10_000;
 const DEFAULT_REACTION_RATE_LIMIT_MAX = 30;
+
+const DEFAULT_TYPING_RATE_LIMIT_WINDOW_MS = 10_000;
+const DEFAULT_TYPING_RATE_LIMIT_MAX = 20;
 
 const DEFAULT_PLAYBACK_RATE_LIMIT_WINDOW_MS = 10_000;
 const DEFAULT_PLAYBACK_RATE_LIMIT_MAX_COMMANDS = 30;
@@ -186,7 +190,25 @@ export function attachRealtime(
 
     const recentChatMessageTimes: number[] = [];
     const recentChatReactionTimes: number[] = [];
+    const recentChatTypingTimes: number[] = [];
     const recentPlaybackCommandTimes: number[] = [];
+    const typingRoomId = session.roomId;
+    const typingParticipantId = session.participantId;
+    let activeTypingName: string | null = null;
+
+    function clearTyping(): void {
+      if (!activeTypingName) {
+        return;
+      }
+
+      const participantName = activeTypingName;
+      activeTypingName = null;
+      socket.to(typingRoomId).emit(SOCKET_EVENTS.CHAT_TYPING, {
+        participantId: typingParticipantId,
+        participantName,
+        typing: false,
+      });
+    }
 
     socket.on(SOCKET_EVENTS.CLOCK_SYNC, (payload, ack) => {
       const respond = (response: ClockSyncAck) => {
@@ -376,8 +398,54 @@ export function attachRealtime(
         return;
       }
 
+      clearTyping();
       io.to(session.roomId).emit(SOCKET_EVENTS.CHAT_MESSAGE, message);
       respond({ ok: true, message });
+    });
+
+    socket.on(SOCKET_EVENTS.CHAT_TYPING, (payload) => {
+      const parsed = chatTypingPayloadSchema.safeParse(payload);
+
+      if (!parsed.success) {
+        return;
+      }
+
+      const participantName = roomService.getCurrentParticipantName(
+        session.roomId,
+        session.participantId,
+        socket.id,
+      );
+
+      if (!participantName) {
+        return;
+      }
+
+      if (!parsed.data.typing) {
+        if (!activeTypingName) {
+          return;
+        }
+
+        clearTyping();
+        return;
+      }
+
+      if (
+        !consumeSlidingWindow(
+          recentChatTypingTimes,
+          Date.now(),
+          DEFAULT_TYPING_RATE_LIMIT_WINDOW_MS,
+          DEFAULT_TYPING_RATE_LIMIT_MAX,
+        )
+      ) {
+        return;
+      }
+
+      activeTypingName = participantName;
+      socket.to(session.roomId).emit(SOCKET_EVENTS.CHAT_TYPING, {
+        participantId: session.participantId,
+        participantName,
+        typing: true,
+      });
     });
 
     socket.on(SOCKET_EVENTS.CHAT_REACTION, (payload, ack) => {
@@ -539,6 +607,7 @@ export function attachRealtime(
       }
 
       socket.data.left = true;
+      clearTyping();
       withdrawShare();
       const removed = roomService.leave(session.roomId, session.participantId);
       socket.leave(session.roomId);
@@ -556,6 +625,7 @@ export function attachRealtime(
         return;
       }
 
+      clearTyping();
       withdrawShare();
 
       const changed = roomService.markDisconnected(

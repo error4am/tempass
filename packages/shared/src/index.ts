@@ -302,6 +302,24 @@ export const chatReactionAckSchema = z.discriminatedUnion("ok", [
 
 export type ChatReactionAck = z.infer<typeof chatReactionAckSchema>;
 
+export const chatTypingPayloadSchema = z
+  .object({
+    typing: z.boolean(),
+  })
+  .strict();
+
+export type ChatTypingPayload = z.infer<typeof chatTypingPayloadSchema>;
+
+export const chatTypingEventSchema = z
+  .object({
+    participantId: z.string().min(1),
+    participantName: displayNameSchema,
+    typing: z.boolean(),
+  })
+  .strict();
+
+export type ChatTypingEvent = z.infer<typeof chatTypingEventSchema>;
+
 export const youtubeVideoIdSchema = z
   .string()
   .regex(
@@ -709,6 +727,7 @@ export const SOCKET_EVENTS = {
   ROOM_LEAVE: "room:leave",
   CHAT_MESSAGE: "chat:message",
   CHAT_REACTION: "chat:reaction",
+  CHAT_TYPING: "chat:typing",
   PLAYBACK_COMMAND: "playback:command",
   PLAYBACK_STATE: "playback:state",
   CLOCK_SYNC: "clock:sync",
@@ -725,6 +744,7 @@ export interface ClientToServerEvents {
   "room:leave": (payload: unknown, ack?: (response: LeaveRoomAck) => void) => void;
   "chat:message": (payload: unknown, ack?: (response: ChatSendAck) => void) => void;
   "chat:reaction": (payload: unknown, ack?: (response: ChatReactionAck) => void) => void;
+  "chat:typing": (payload: unknown) => void;
   "playback:command": (
     payload: unknown,
     ack?: (response: PlaybackCommandAck) => void,
@@ -742,6 +762,7 @@ export interface ServerToClientEvents {
   "presence:update": (update: PresenceUpdate) => void;
   "chat:message": (message: ChatMessage) => void;
   "chat:reaction": (update: ChatReactionUpdate) => void;
+  "chat:typing": (event: ChatTypingEvent) => void;
   "playback:state": (update: PlaybackUpdate) => void;
   "bridge:state": (state: BridgeState | null) => void;
   "bridge:command": (command: BridgeCommand) => void;
