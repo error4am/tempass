@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 
 import {
   MAX_DISPLAY_NAME_LENGTH,
@@ -21,8 +21,6 @@ import { extractRoomId } from "../lib/invite";
 import { roomErrorMessage } from "../lib/roomErrors";
 import { navigate } from "../lib/router";
 import { loadDisplayName, saveDisplayName, saveSession } from "../lib/session";
-import { captureViewportSnapshot, releaseSnapshot } from "../lib/shatterSnapshot";
-import { useShatterTransition } from "../lib/shatterTransition";
 
 const inputStyles =
   "h-11 w-full rounded-lg border border-white/[0.08] bg-[#0e0e10] px-3.5 text-sm text-[#e5e1e4] placeholder:text-[#6c666d] transition focus:border-[#ff516a]/70 focus:outline-none focus:ring-2 focus:ring-[#ff516a]/20";
@@ -41,32 +39,6 @@ export function Home() {
 
   const [inviteInput, setInviteInput] = useState("");
   const [joinError, setJoinError] = useState<string | null>(null);
-  const createButtonRef = useRef<HTMLButtonElement | null>(null);
-  const clickOriginRef = useRef<{ x: number; y: number } | null>(null);
-  const { startShatter } = useShatterTransition();
-
-  function resolveImpactOrigin(): { x: number; y: number } {
-    const pointerOrigin = clickOriginRef.current;
-    clickOriginRef.current = null;
-
-    if (pointerOrigin) {
-      return pointerOrigin;
-    }
-
-    const rect = createButtonRef.current?.getBoundingClientRect();
-
-    if (rect && (rect.width > 0 || rect.height > 0)) {
-      return {
-        x: rect.left + rect.width / 2,
-        y: rect.top + rect.height / 2,
-      };
-    }
-
-    return {
-      x: window.innerWidth / 2,
-      y: window.innerHeight / 2,
-    };
-  }
 
   async function handleCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -74,9 +46,6 @@ export function Home() {
     if (creating) {
       return;
     }
-
-    const origin = resolveImpactOrigin();
-    const snapshotPromise = captureViewportSnapshot();
 
     setCreating(true);
     setCreateError(null);
@@ -87,7 +56,7 @@ export function Home() {
     };
 
     try {
-      const [result, snapshot] = await Promise.all([createRoom(input), snapshotPromise]);
+      const result = await createRoom(input);
 
       saveDisplayName(result.participant.displayName);
       saveSession(result.room.id, {
@@ -95,21 +64,8 @@ export function Home() {
         participantId: result.participant.id,
         displayName: result.participant.displayName,
       });
-
-      const targetPath = `/room/${result.room.id}`;
-
-      if (snapshot) {
-        startShatter({
-          snapshot,
-          originX: origin.x,
-          originY: origin.y,
-          onNavigate: () => navigate(targetPath),
-        });
-      } else {
-        navigate(targetPath);
-      }
+      navigate(`/room/${result.room.id}`);
     } catch (error) {
-      void snapshotPromise.then(releaseSnapshot);
       setCreateError(
         error instanceof ApiError
           ? roomErrorMessage(error.code, error.message)
@@ -223,13 +179,7 @@ export function Home() {
             ) : null}
 
             <button
-              ref={createButtonRef}
               type="submit"
-              onPointerDown={(event) => {
-                if (event.clientX !== 0 || event.clientY !== 0) {
-                  clickOriginRef.current = { x: event.clientX, y: event.clientY };
-                }
-              }}
               className={`${primaryButtonStyles} mt-auto w-full`}
               disabled={creating}
             >
