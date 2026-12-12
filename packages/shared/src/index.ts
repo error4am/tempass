@@ -709,6 +709,7 @@ export const roomErrorCodes = [
   "MEDIA_TOO_LARGE",
   "MEDIA_LIMIT_REACHED",
   "RATE_LIMITED",
+  "SERVER_BUSY",
   "INTERNAL",
 ] as const;
 

@@ -190,4 +190,104 @@ describe("room HTTP API", () => {
 
     expect(response.headers["access-control-allow-origin"]).toBe(TEST_WEB_ORIGIN);
   });
+
+  it("sets baseline security headers and hides x-powered-by", async () => {
+    const { app } = createTestContext();
+    const response = await request(app).get("/health").expect(200);
+
+    expect(response.headers["x-content-type-options"]).toBe("nosniff");
+    expect(response.headers["x-frame-options"]).toBe("DENY");
+    expect(response.headers["referrer-policy"]).toBe("no-referrer");
+    expect(response.headers["x-powered-by"]).toBeUndefined();
+  });
+
+  it("rate-limits room creation per client IP behind a proxy", async () => {
+    const { app } = createTestContext({
+      roomsOptions: {
+        createRateLimitWindowMs: 60_000,
+        createRateLimitMaxRequests: 2,
+      },
+    });
+
+    await request(app)
+      .post("/api/rooms")
+      .set("X-Forwarded-For", "198.51.100.10")
+      .send({ displayName: "Alex" })
+      .expect(201);
+
+    await request(app)
+      .post("/api/rooms")
+      .set("X-Forwarded-For", "198.51.100.10")
+      .send({ displayName: "Sam" })
+      .expect(201);
+
+    const blocked = await request(app)
+      .post("/api/rooms")
+      .set("X-Forwarded-For", "198.51.100.10")
+      .send({ displayName: "Cara" });
+
+    expect(blocked.status).toBe(429);
+    expect(blocked.body.code).toBe("RATE_LIMITED");
+
+    await request(app)
+      .post("/api/rooms")
+      .set("X-Forwarded-For", "198.51.100.11")
+      .send({ displayName: "Jordan" })
+      .expect(201);
+  });
+
+  it("rate-limits repeated join attempts on a room", async () => {
+    const { app } = createTestContext({
+      roomsOptions: {
+        joinRateLimitWindowMs: 60_000,
+        joinRateLimitMaxRequests: 2,
+      },
+    });
+
+    const created = await request(app)
+      .post("/api/rooms")
+      .set("X-Forwarded-For", "198.51.100.20")
+      .send({ displayName: "Alex", password: "topsecret9" })
+      .expect(201);
+
+    await request(app)
+      .post(`/api/rooms/${created.body.room.id}/join`)
+      .set("X-Forwarded-For", "198.51.100.21")
+      .send({ displayName: "Sam", password: "wrongpass1" })
+      .expect(401);
+
+    await request(app)
+      .post(`/api/rooms/${created.body.room.id}/join`)
+      .set("X-Forwarded-For", "198.51.100.21")
+      .send({ displayName: "Sam", password: "wrongpass2" })
+      .expect(401);
+
+    const throttled = await request(app)
+      .post(`/api/rooms/${created.body.room.id}/join`)
+      .set("X-Forwarded-For", "198.51.100.21")
+      .send({ displayName: "Sam", password: "topsecret9" });
+
+    expect(throttled.status).toBe(429);
+    expect(throttled.body.code).toBe("RATE_LIMITED");
+  });
+
+  it("enforces maxRooms capacity and frees slots after rooms expire", async () => {
+    let now = 1_000;
+    const { app } = createTestContext({
+      maxRooms: 2,
+      roomMaxAgeMs: 60_000,
+      now: () => now,
+    });
+
+    await request(app).post("/api/rooms").send({ displayName: "Alex" }).expect(201);
+    await request(app).post("/api/rooms").send({ displayName: "Sam" }).expect(201);
+
+    const full = await request(app).post("/api/rooms").send({ displayName: "Cara" });
+    expect(full.status).toBe(503);
+    expect(full.body.code).toBe("SERVER_BUSY");
+
+    now += 61_000;
+
+    await request(app).post("/api/rooms").send({ displayName: "Jordan" }).expect(201);
+  });
 });

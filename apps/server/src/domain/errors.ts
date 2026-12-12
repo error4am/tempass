@@ -12,6 +12,7 @@ const STATUS_BY_CODE: Record<RoomErrorCode, number> = {
   MEDIA_TOO_LARGE: 413,
   MEDIA_LIMIT_REACHED: 413,
   RATE_LIMITED: 429,
+  SERVER_BUSY: 503,
   INTERNAL: 500,
 };
 
@@ -27,6 +28,7 @@ const MESSAGE_BY_CODE: Record<RoomErrorCode, string> = {
   MEDIA_TOO_LARGE: "That image is too large",
   MEDIA_LIMIT_REACHED: "This room has reached its image storage limit",
   RATE_LIMITED: "Too many requests",
+  SERVER_BUSY: "Tempass is at room capacity right now. Please try again shortly.",
   INTERNAL: "Something went wrong",
 };
 

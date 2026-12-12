@@ -28,6 +28,7 @@ const envSchema = z
     CORS_ORIGIN: originSchema.default("http://localhost:5173"),
     WEB_ORIGIN: originSchema.default("http://localhost:5173"),
     MAX_PARTICIPANTS: z.coerce.number().int().min(1).max(10).default(2),
+    MAX_ROOMS: z.coerce.number().int().min(1).max(10_000).default(500),
     RECONNECT_GRACE_MS: z.coerce.number().int().min(1_000).max(600_000).default(30_000),
     EMPTY_ROOM_TTL_MS: z.coerce.number().int().min(1_000).default(300_000),
     ROOM_MAX_AGE_MS: z.coerce.number().int().min(60_000).default(43_200_000),
@@ -77,6 +78,7 @@ export interface AppConfig {
   corsOrigin: string;
   webOrigin: string;
   maxParticipants: number;
+  maxRooms: number;
   reconnectGraceMs: number;
   emptyRoomTtlMs: number;
   roomMaxAgeMs: number;
@@ -102,6 +104,7 @@ export function parseConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     corsOrigin: parsed.data.CORS_ORIGIN,
     webOrigin: parsed.data.WEB_ORIGIN,
     maxParticipants: parsed.data.MAX_PARTICIPANTS,
+    maxRooms: parsed.data.MAX_ROOMS,
     reconnectGraceMs: parsed.data.RECONNECT_GRACE_MS,
     emptyRoomTtlMs: parsed.data.EMPTY_ROOM_TTL_MS,
     roomMaxAgeMs: parsed.data.ROOM_MAX_AGE_MS,

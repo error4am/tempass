@@ -30,6 +30,7 @@ export interface StoredSession {
 
 export interface RoomServiceOptions {
   capacity: number;
+  maxRooms: number;
   reconnectGraceMs: number;
   emptyRoomTtlMs: number;
   roomMaxAgeMs: number;

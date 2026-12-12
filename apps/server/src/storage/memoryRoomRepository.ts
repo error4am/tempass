@@ -23,4 +23,8 @@ export class MemoryRoomRepository implements RoomRepository {
   all(): Iterable<StoredRoom> {
     return this.rooms.values();
   }
+
+  count(): number {
+    return this.rooms.size;
+  }
 }

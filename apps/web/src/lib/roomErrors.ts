@@ -4,6 +4,8 @@ const ROOM_ERROR_MESSAGES: Record<string, string> = {
   BAD_PASSWORD: "That room password is incorrect.",
   INVALID_INPUT: "Please check the form and try again.",
   UNAUTHORIZED: "Your room session expired. Join the room again.",
+  RATE_LIMITED: "Too many attempts. Wait a moment and try again.",
+  SERVER_BUSY: "Tempass is at room capacity right now. Please try again shortly.",
   NETWORK: "Could not reach the Tempass server. Is it running?",
   INTERNAL: "Something went wrong. Please try again.",
 };

@@ -47,6 +47,7 @@ import type {
 
 const DEFAULTS = {
   capacity: 2,
+  maxRooms: 500,
   reconnectGraceMs: 30_000,
   emptyRoomTtlMs: 300_000,
   roomMaxAgeMs: 43_200_000,
@@ -77,6 +78,7 @@ function cloneChatMessage(message: ChatMessage): ChatMessage {
 
 export class RoomService {
   private readonly capacity: number;
+  private readonly maxRooms: number;
   private readonly reconnectGraceMs: number;
   private readonly emptyRoomTtlMs: number;
   private readonly roomMaxAgeMs: number;
@@ -90,6 +92,7 @@ export class RoomService {
     options: Partial<RoomServiceOptions> = {},
   ) {
     this.capacity = options.capacity ?? DEFAULTS.capacity;
+    this.maxRooms = options.maxRooms ?? DEFAULTS.maxRooms;
     this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULTS.reconnectGraceMs;
     this.emptyRoomTtlMs = options.emptyRoomTtlMs ?? DEFAULTS.emptyRoomTtlMs;
     this.roomMaxAgeMs = options.roomMaxAgeMs ?? DEFAULTS.roomMaxAgeMs;
@@ -105,6 +108,13 @@ export class RoomService {
   }
 
   async createRoom(input: CreateRoomRequest): Promise<RoomAccess> {
+    if (this.repository.count() >= this.maxRooms) {
+      this.sweep();
+      if (this.repository.count() >= this.maxRooms) {
+        throw new RoomError("SERVER_BUSY");
+      }
+    }
+
     const passwordHash =
       input.password === undefined ? null : await hashPassword(input.password);
     const createdAt = this.now();

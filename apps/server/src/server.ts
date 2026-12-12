@@ -12,6 +12,11 @@ import { MemoryRoomRepository } from "./storage/memoryRoomRepository";
 
 export interface TempassRuntimeOptions {
   capacity?: number;
+  maxRooms?: number;
+  roomCreateRateLimitWindowMs?: number;
+  roomCreateRateLimitMaxRequests?: number;
+  roomJoinRateLimitWindowMs?: number;
+  roomJoinRateLimitMaxRequests?: number;
   reconnectGraceMs?: number;
   emptyRoomTtlMs?: number;
   roomMaxAgeMs?: number;
@@ -55,6 +60,7 @@ export function createRuntime(options: TempassRuntimeOptions = {}): TempassRunti
 
   const roomService = new RoomService(new MemoryRoomRepository(), {
     capacity: options.capacity ?? config.maxParticipants,
+    maxRooms: options.maxRooms ?? config.maxRooms,
     reconnectGraceMs: options.reconnectGraceMs ?? config.reconnectGraceMs,
     emptyRoomTtlMs: options.emptyRoomTtlMs ?? config.emptyRoomTtlMs,
     roomMaxAgeMs: options.roomMaxAgeMs ?? config.roomMaxAgeMs,
@@ -67,6 +73,12 @@ export function createRuntime(options: TempassRuntimeOptions = {}): TempassRunti
     roomService,
     webOrigin,
     corsOrigin,
+    roomsOptions: {
+      createRateLimitWindowMs: options.roomCreateRateLimitWindowMs,
+      createRateLimitMaxRequests: options.roomCreateRateLimitMaxRequests,
+      joinRateLimitWindowMs: options.roomJoinRateLimitWindowMs,
+      joinRateLimitMaxRequests: options.roomJoinRateLimitMaxRequests,
+    },
     mediaOptions: {
       uploadRateLimitWindowMs: options.mediaUploadRateLimitWindowMs,
       uploadRateLimitMaxUploads: options.mediaUploadRateLimitMaxUploads,

@@ -19,6 +19,12 @@ describe("parseConfig", () => {
     expect(config.port).toBe(3001);
     expect(config.corsOrigin).toBe("http://localhost:5173");
     expect(config.webOrigin).toBe("http://localhost:5173");
+    expect(config.maxRooms).toBe(500);
+  });
+
+  it("parses MAX_ROOMS when configured", () => {
+    const config = parseConfig({ NODE_ENV: "development", MAX_ROOMS: "250" });
+    expect(config.maxRooms).toBe(250);
   });
 
   it("binds all interfaces by default in production", () => {

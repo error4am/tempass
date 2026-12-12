@@ -5,4 +5,5 @@ export interface RoomRepository {
   find(roomId: string): StoredRoom | undefined;
   delete(roomId: string): boolean;
   all(): Iterable<StoredRoom>;
+  count(): number;
 }
